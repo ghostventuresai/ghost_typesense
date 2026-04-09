@@ -1444,9 +1444,11 @@ void filter_result_iterator_t::init(const bool& enable_lazy_evaluation, const bo
 
                 if (a_filter.apply_not_equals) {
                     auto const& num_ids = index->seq_ids->num_ids();
-                    approx_filter_ids_length = approx_filter_ids_length >= num_ids ? num_ids : (num_ids - approx_filter_ids_length);
+                    auto const not_equals_filter_ids_approx = approx_filter_ids_length >= num_ids ?
+                                                              num_ids : (num_ids - approx_filter_ids_length);
+                    approx_filter_ids_length = num_ids;
 
-                    if (approx_filter_ids_length < numeric_filter_ids_threshold) {
+                    if (not_equals_filter_ids_approx < numeric_filter_ids_threshold) {
                         // Since there are very few matches, and we have to apply not equals, iteration will be inefficient.
                         compute_iterators();
                         return;
@@ -1604,9 +1606,11 @@ void filter_result_iterator_t::init(const bool& enable_lazy_evaluation, const bo
 
                 if (a_filter.apply_not_equals) {
                     auto const& num_ids = index->seq_ids->num_ids();
-                    approx_filter_ids_length = approx_filter_ids_length >= num_ids ? num_ids : (num_ids - approx_filter_ids_length);
+                    auto const not_equals_filter_ids_approx = approx_filter_ids_length >= num_ids ?
+                                                              num_ids : (num_ids - approx_filter_ids_length);
+                    approx_filter_ids_length = num_ids;
 
-                    if (approx_filter_ids_length < numeric_filter_ids_threshold) {
+                    if (not_equals_filter_ids_approx < numeric_filter_ids_threshold) {
                         // Since there are very few matches, and we have to apply not equals, iteration will be inefficient.
                         compute_iterators();
                         return;
@@ -1909,6 +1913,7 @@ void filter_result_iterator_t::init(const bool& enable_lazy_evaluation, const bo
     } else if (f.is_string()) {
         art_tree* t = index->search_index.at(a_filter.field_name);
 
+
         for (uint32_t i = 0; i < a_filter.values.size(); i++) {
             auto filter_value = a_filter.values[i];
             auto is_prefix_match = filter_value.size() > 1 && filter_value[filter_value.size() - 1] == '*';
@@ -2066,9 +2071,15 @@ void filter_result_iterator_t::init(const bool& enable_lazy_evaluation, const bo
 
         if (a_filter.apply_not_equals) {
             auto const& num_ids = index->seq_ids->num_ids();
-            approx_filter_ids_length = approx_filter_ids_length >= num_ids ? num_ids : (num_ids - approx_filter_ids_length);
+            // Preserve OR-sum-based hint for eager-materialization threshold.
+            auto const not_equals_filter_ids_approx = approx_filter_ids_length >= num_ids ?
+                                                      num_ids : (num_ids - approx_filter_ids_length);
 
-            if (approx_filter_ids_length < string_filter_ids_threshold) {
+            // Per-value string counts are only token-level approximations until exact
+            // value matching runs, so they are not a safe bound for lazy NOT iterators.
+            approx_filter_ids_length = num_ids;
+
+            if (not_equals_filter_ids_approx < string_filter_ids_threshold) {
                 // Since there are very few matches, and we have to apply not equals, iteration will be inefficient.
                 compute_iterators();
                 return;

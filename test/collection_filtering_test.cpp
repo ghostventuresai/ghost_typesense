@@ -4259,3 +4259,304 @@ TEST_F(CollectionFilteringTest, DeepNestedObjectFieldsFiltering) {
     ASSERT_EQ("Pizza", result["hits"][0]["document"]["root"]["main"]["name"]);
     ASSERT_EQ("Pasta", result["hits"][1]["document"]["root"]["main"]["name"]);
 }
+
+TEST_F(CollectionFilteringTest, LazyFilterNotInArrayDeepPagination) {
+    // Bug: deep pagination with --enable-lazy-filter returns empty hits when a NOT-IN
+    // array filter's approx_filter_ids_length underestimates, causing the topster to
+    // be sized too small for pages beyond the (incorrect) approximation.
+    nlohmann::json schema = R"({
+        "name": "lazy_not_in_test",
+        "fields": [
+            {"name": "app_id", "type": "string", "facet": true},
+            {"name": "tags", "type": "string[]", "facet": true},
+            {"name": "is_active", "type": "bool", "facet": true},
+            {"name": "score", "type": "int32"}
+        ]
+    })"_json;
+
+    auto op = collectionManager.create_collection(schema);
+    ASSERT_TRUE(op.ok());
+    Collection* coll = op.get();
+
+    // 100 docs: 70 good (active, safe tags), 20 excluded (active, bad tags), 10 inactive.
+    const std::vector<std::string> good_tags = {"safe", "clean", "general", "family", "fun"};
+    const std::vector<std::string> bad_tags = {"tag_a", "tag_b", "tag_c", "tag_d", "tag_e"};
+
+    for (int i = 0; i < 100; i++) {
+        nlohmann::json doc;
+        doc["app_id"] = "myapp";
+        doc["score"] = 100 - i; // deterministic descending scores
+
+        int mod = i % 10;
+        if (mod < 7) {
+            doc["tags"] = {good_tags[i % good_tags.size()], good_tags[(i + 2) % good_tags.size()]};
+            doc["is_active"] = true;
+        } else if (mod < 9) {
+            doc["tags"] = {bad_tags[i % bad_tags.size()], bad_tags[(i + 1) % bad_tags.size()]};
+            doc["is_active"] = true;
+        } else {
+            doc["tags"] = {good_tags[i % good_tags.size()]};
+            doc["is_active"] = false;
+        }
+
+        auto add_op = coll->add(doc.dump());
+        ASSERT_TRUE(add_op.ok());
+    }
+
+    const std::string filter = "app_id:myapp && tags:!=[tag_a,tag_b,tag_c,tag_d,tag_e] && is_active:true";
+
+    // First page: get total found count.
+    auto req_params = new std::map<std::string, std::string>();
+    (*req_params)["collection"] = "lazy_not_in_test";
+    (*req_params)["q"] = "*";
+    (*req_params)["filter_by"] = filter;
+    (*req_params)["sort_by"] = "score:desc";
+    (*req_params)["per_page"] = "10";
+    (*req_params)["page"] = "1";
+
+    nlohmann::json embedded_params;
+    std::string json_res;
+    auto now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok());
+    auto result = nlohmann::json::parse(json_res);
+
+    size_t found = result["found"].get<size_t>();
+    ASSERT_EQ(70, found);
+
+    // Paginate through ALL pages, collecting every hit.
+    size_t total_retrieved = 0;
+    size_t per_page = 10;
+    size_t max_pages = (found / per_page) + 1;
+
+    for (size_t page = 1; page <= max_pages; page++) {
+        delete req_params;
+        req_params = new std::map<std::string, std::string>();
+        (*req_params)["collection"] = "lazy_not_in_test";
+        (*req_params)["q"] = "*";
+        (*req_params)["filter_by"] = filter;
+        (*req_params)["sort_by"] = "score:desc";
+        (*req_params)["per_page"] = std::to_string(per_page);
+        (*req_params)["page"] = std::to_string(page);
+
+        json_res.clear();
+        now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
+        search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+        ASSERT_TRUE(search_op.ok());
+        result = nlohmann::json::parse(json_res);
+
+        size_t hits = result["hits"].size();
+        total_retrieved += hits;
+
+        // Every page up to the last full page must have per_page results.
+        if (page < max_pages) {
+            ASSERT_EQ(per_page, hits);
+        }
+    }
+
+    delete req_params;
+
+    // All 70 matching docs must be retrievable through pagination.
+    ASSERT_EQ(found, total_retrieved);
+}
+
+TEST_F(CollectionFilteringTest, LazyFilterNotInMultiTokenStringDeepPagination) {
+    // Keep the lazy approximation <= 20 so TEST_BUILD does not eagerly materialize
+    // the iterator before topster sizing. The exact NOT result is 21, but the
+    // current approximation drops below that because each multi-token filter value
+    // is estimated from token-level minima instead of exact phrase/value matches.
+    nlohmann::json schema = R"({
+        "name": "lazy_not_in_multi_token_test",
+        "fields": [
+            {"name": "title", "type": "string", "facet": true},
+            {"name": "score", "type": "int32"}
+        ]
+    })"_json;
+
+    auto op = collectionManager.create_collection(schema);
+    ASSERT_TRUE(op.ok());
+    Collection* coll = op.get();
+
+    for (int i = 0; i < 30; i++) {
+        nlohmann::json doc;
+        doc["score"] = 30 - i;
+
+        if (i < 5) {
+            doc["title"] = "alpha beta";
+        } else if (i < 9) {
+            doc["title"] = "alpha gamma";
+        } else if (i < 19) {
+            doc["title"] = "alpha beta delta";
+        } else {
+            doc["title"] = "alpha gamma delta";
+        }
+
+        auto add_op = coll->add(doc.dump());
+        ASSERT_TRUE(add_op.ok());
+    }
+
+    const std::string filter = "title:!=[alpha beta,alpha gamma]";
+
+    auto req_params = new std::map<std::string, std::string>();
+    (*req_params)["collection"] = "lazy_not_in_multi_token_test";
+    (*req_params)["q"] = "*";
+    (*req_params)["filter_by"] = filter;
+    (*req_params)["sort_by"] = "score:desc";
+    (*req_params)["per_page"] = "10";
+    (*req_params)["page"] = "1";
+    (*req_params)["enable_lazy_filter"] = "true";
+
+    nlohmann::json embedded_params;
+    std::string json_res;
+    auto now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok());
+    auto result = nlohmann::json::parse(json_res);
+
+    size_t found = result["found"].get<size_t>();
+    ASSERT_EQ(21, found);
+    ASSERT_EQ(10, result["hits"].size());
+
+    size_t total_retrieved = result["hits"].size();
+    size_t per_page = 10;
+    size_t total_pages = (found / per_page) + 1;
+
+    for (size_t page = 2; page <= total_pages; page++) {
+        delete req_params;
+        req_params = new std::map<std::string, std::string>();
+        (*req_params)["collection"] = "lazy_not_in_multi_token_test";
+        (*req_params)["q"] = "*";
+        (*req_params)["filter_by"] = filter;
+        (*req_params)["sort_by"] = "score:desc";
+        (*req_params)["per_page"] = std::to_string(per_page);
+        (*req_params)["page"] = std::to_string(page);
+        (*req_params)["enable_lazy_filter"] = "true";
+
+        json_res.clear();
+        now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
+        search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+        ASSERT_TRUE(search_op.ok());
+        result = nlohmann::json::parse(json_res);
+
+        size_t hits = result["hits"].size();
+        total_retrieved += hits;
+
+        if (page == 2) {
+            ASSERT_EQ(10, hits);
+        } else {
+            ASSERT_EQ(1, hits);
+        }
+    }
+
+    delete req_params;
+    ASSERT_EQ(found, total_retrieved);
+}
+
+TEST_F(CollectionFilteringTest, LazyFilterNotInNumericOverlapDeepPagination) {
+    // Regression: numeric NOT-IN on int32[] with overlapping posting lists.
+    // Docs with tags=[1,2] appear in both S1 and S2. OR-sum = S1+S2 = 20 double-
+    // counts the overlap, so old approx = num_ids - 20 = 5, but actual NOT = 15.
+    // The undersized topster (5) drops results beyond page 1.
+    nlohmann::json schema = R"({
+        "name": "lazy_not_in_numeric_overlap",
+        "fields": [
+            {"name": "tags", "type": "int32[]", "facet": true},
+            {"name": "score", "type": "int32"}
+        ]
+    })"_json;
+
+    auto op = collectionManager.create_collection(schema);
+    ASSERT_TRUE(op.ok());
+    Collection* coll = op.get();
+
+    // 10 docs with tags=[1,2] (excluded), 15 docs with tags=[3] (matching NOT).
+    for (int i = 0; i < 25; i++) {
+        nlohmann::json doc;
+        doc["score"] = 25 - i;
+        if (i < 10) {
+            doc["tags"] = {1, 2};
+        } else {
+            doc["tags"] = {3};
+        }
+        auto add_op = coll->add(doc.dump());
+        ASSERT_TRUE(add_op.ok());
+    }
+
+    const std::string filter = "tags:!=[1, 2]";
+
+    auto req_params = new std::map<std::string, std::string>();
+    (*req_params)["collection"] = "lazy_not_in_numeric_overlap";
+    (*req_params)["q"] = "*";
+    (*req_params)["filter_by"] = filter;
+    (*req_params)["sort_by"] = "score:desc";
+    (*req_params)["per_page"] = "5";
+    (*req_params)["page"] = "1";
+    (*req_params)["enable_lazy_filter"] = "true";
+
+    nlohmann::json embedded_params;
+    std::string json_res;
+    auto now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok());
+    auto result = nlohmann::json::parse(json_res);
+
+    size_t found = result["found"].get<size_t>();
+    ASSERT_EQ(15, found);
+    ASSERT_EQ(5, result["hits"].size());
+
+    // Page 2 — fails without fix because topster is sized at 5 (old approx).
+    delete req_params;
+    req_params = new std::map<std::string, std::string>();
+    (*req_params)["collection"] = "lazy_not_in_numeric_overlap";
+    (*req_params)["q"] = "*";
+    (*req_params)["filter_by"] = filter;
+    (*req_params)["sort_by"] = "score:desc";
+    (*req_params)["per_page"] = "5";
+    (*req_params)["page"] = "2";
+    (*req_params)["enable_lazy_filter"] = "true";
+
+    json_res.clear();
+    now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok());
+    result = nlohmann::json::parse(json_res);
+
+    // Without fix: topster=5, page 2 returns 0 hits.
+    // With fix: topster=15, page 2 returns 5 hits.
+    ASSERT_EQ(5, result["hits"].size());
+
+    // Page 3 — last page with 5 remaining results.
+    delete req_params;
+    req_params = new std::map<std::string, std::string>();
+    (*req_params)["collection"] = "lazy_not_in_numeric_overlap";
+    (*req_params)["q"] = "*";
+    (*req_params)["filter_by"] = filter;
+    (*req_params)["sort_by"] = "score:desc";
+    (*req_params)["per_page"] = "5";
+    (*req_params)["page"] = "3";
+    (*req_params)["enable_lazy_filter"] = "true";
+
+    json_res.clear();
+    now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    search_op = collectionManager.do_search(*req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok());
+    result = nlohmann::json::parse(json_res);
+
+    ASSERT_EQ(5, result["hits"].size());
+
+    delete req_params;
+}
